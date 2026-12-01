@@ -6,6 +6,8 @@ from pathlib import Path
 import sqlite3
 import uuid
 
+from .semantics import text
+
 
 def canonical(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':'), allow_nan=False)
@@ -51,6 +53,19 @@ CREATE INDEX IF NOT EXISTS publication_lookup
     ON publications(channel, effective DESC, sequence DESC);
 CREATE TABLE IF NOT EXISTS decisions (
     id TEXT PRIMARY KEY, observed TEXT NOT NULL, payload TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS ramp_reviews (
+    channel TEXT NOT NULL,
+    experiment TEXT NOT NULL,
+    revision TEXT NOT NULL,
+    effective TEXT NOT NULL,
+    created TEXT NOT NULL,
+    envelope TEXT NOT NULL,
+    snapshot TEXT NOT NULL,
+    plan_rows TEXT NOT NULL,
+    plan_fingerprint TEXT NOT NULL,
+    consumed TEXT NOT NULL,
+    PRIMARY KEY(channel, experiment)
 );
 '''
 
@@ -190,6 +205,148 @@ class Registry:
             return self.activate(connection, channel, version, instant(command['effective']),
                                  command.get('expected'), 'rollback')
 
+    def _ramp_context(self, connection, command, at):
+        from .ramp_gate import gate as ramp_gate
+
+        channel = command.get('channel', 'launch_enrollment')
+        if channel != 'launch_enrollment':
+            raise ValueError('ramp gate applies to the launch_enrollment channel')
+        self.module(channel)
+        experiment = text(command, 'experiment')
+        surface = text(command, 'surface')
+        effective = instant(command['effective'])
+        envelope = command.get('envelope')
+        if not isinstance(envelope, dict):
+            raise ValueError('envelope must be the proposed publication object')
+        envelope = dict(envelope)
+        envelope.setdefault('effective', command['effective'])
+        head = self.current(connection, channel)
+        if head is None:
+            raise Missing('ramp gate requires an existing head revision to review against')
+        if envelope.get('expected') != head['revision']:
+            raise Conflict('ramp review must be based on the current head')
+        if effective < head['effective']:
+            raise Conflict('proposed time precedes the active head')
+        mode, _, plan_rows, rejected = self.materialize(
+            connection, channel, envelope, self.module(channel), envelope.get('expected'), envelope['rows'],
+        )
+        if rejected and envelope.get('accept_partial', False) is not True:
+            raise ValueError(f'{len(rejected)} rejected rows in ramp envelope; inspect before allowing partial publication')
+        plan_weight = ramp_gate.planned_weight(plan_rows, experiment)
+        if plan_weight is None:
+            raise ValueError('experiment is not touched by the ramp envelope')
+        head_records = json.loads(self.revision(connection, channel, head['revision'])['records'])
+        baseline_weight = next((row['weight'] for row in head_records if row.get('id') == experiment), None)
+        # 健康复核与分组预测只看当前真实生效的来源；计划行仅用于目标权重、指纹与最终发布。
+        rows_by_channel = {}
+        for name in self.stages:
+            loaded = self.active_rows(connection, name, at)
+            if loaded is None:
+                raise Missing(f'no effective revision for {name}')
+            rows_by_channel[name] = loaded
+        return {
+            'channel': channel,
+            'experiment': experiment,
+            'surface': surface,
+            'effective': effective,
+            'envelope': envelope,
+            'mode': mode,
+            'plan_rows': plan_rows,
+            'rejected': rejected,
+            'baseline_weight': baseline_weight,
+            'plan_weight': plan_weight,
+            'rows_by_channel': rows_by_channel,
+        }
+
+    def ramp_review(self, command):
+        """基于当前头版本做扩量预审，固化健康结论与分组预测，不移动发布头。"""
+        from .ramp_gate import gate as ramp_gate
+
+        at = instant(command.get('at', utc_now()))
+        with self.write() as connection:
+            prepared = self._ramp_context(connection, command, at)
+            channel, experiment = prepared['channel'], prepared['experiment']
+            rows = {name: payload[0] for name, payload in prepared['rows_by_channel'].items()}
+            snapshot = ramp_gate.review_snapshot(
+                rows,
+                experiment=experiment,
+                surface=prepared['surface'],
+                at=at,
+                effective=prepared['effective'],
+                baseline_weight=prepared['baseline_weight'],
+                plan_weight=prepared['plan_weight'],
+            )
+            head = self.current(connection, channel)
+            consumed = {
+                name: {'revision': payload[1]['revision'], 'activation': payload[1]['sequence']}
+                for name, payload in prepared['rows_by_channel'].items()
+            }
+            record = {
+                'channel': channel,
+                'experiment': experiment,
+                'revision': head['revision'],
+                'effective': prepared['effective'],
+                'created': utc_now(),
+                'envelope': prepared['envelope'],
+                'snapshot': snapshot,
+                'plan_rows': prepared['plan_rows'],
+                'plan_fingerprint': digest(prepared['plan_rows']),
+                'consumed': consumed,
+            }
+            connection.execute('DELETE FROM ramp_reviews WHERE channel=? AND experiment=?', (channel, experiment))
+            connection.execute(
+                'INSERT INTO ramp_reviews VALUES(?,?,?,?,?,?,?,?,?,?)',
+                (channel, experiment, head['revision'], prepared['effective'], record['created'],
+                 canonical(record['envelope']), canonical(snapshot), canonical(prepared['plan_rows']),
+                 record['plan_fingerprint'], canonical(consumed)),
+            )
+        publishable = snapshot['health'] == 'healthy' and bool(snapshot['group_prediction'])
+        return {'channel': channel, 'experiment': experiment, 'publishable': publishable,
+                'snapshot': snapshot, 'rejected': prepared['rejected'], 'review': record}
+
+    def ramp_publish(self, command):
+        """凭现有预审执行扩量发布；闸门未过则整体拒绝且不写入任何发布。"""
+        from .ramp_gate import gate as ramp_gate
+        from .ramp_gate.replay import run_pipeline
+
+        at = instant(command.get('at', utc_now()))
+        with self.write() as connection:
+            prepared = self._ramp_context(connection, command, at)
+            channel, experiment = prepared['channel'], prepared['experiment']
+            record = connection.execute(
+                'SELECT snapshot, plan_fingerprint FROM ramp_reviews WHERE channel=? AND experiment=?',
+                (channel, experiment),
+            ).fetchone()
+            if record is None:
+                raise ramp_gate.RampBlocked(['missing_prereview'], [])
+            stored = json.loads(record['snapshot'])
+            if digest(prepared['plan_rows']) != record['plan_fingerprint']:
+                raise ramp_gate.RampBlocked(['plan_changed_after_prereview'], [])
+            current_rows = {name: payload[0] for name, payload in prepared['rows_by_channel'].items()}
+            checks = ramp_gate.evaluate_gate(
+                stored,
+                plan_rows=prepared['plan_rows'],
+                rows=current_rows,
+                surface=prepared['surface'],
+                at=at,
+            )
+            # 原入口核对：在发布前用计划行模拟发布后的 launch_enrollment，其余来源保持当前生效版本。
+            verification_rows = dict(prepared['rows_by_channel'])
+            head_payload = verification_rows[channel]
+            verification_rows[channel] = (prepared['plan_rows'], head_payload[1], head_payload[2])
+            verification_request = command.get('verification_request')
+            if not verification_request:
+                identity_rows = current_rows['merchant_identity']
+                shop = next((row['shop'] for row in identity_rows
+                             if row.get('enabled') and row.get('cohort')), None)
+                verification_request = {'shop': shop, 'surface': prepared['surface'],
+                                        'request_id': f"ramp-{experiment}"}
+            verification = run_pipeline(self, verification_rows, verification_request, at)
+            publication = self._publish(connection, channel, prepared['envelope'])
+            connection.execute('DELETE FROM ramp_reviews WHERE channel=? AND experiment=?', (channel, experiment))
+        return {'channel': channel, 'experiment': experiment, 'effective': prepared['effective'],
+                'checks': checks, 'verification': verification, 'publication': publication}
+
     def provision(self, fixture):
         with self.write() as connection:
             for channel, rows in fixture['channels'].items():
@@ -222,30 +379,29 @@ class Registry:
         return dict(source.browse(rows, options, at), channel=channel, version=active['revision'],
                     sequence=active['sequence'])
 
+    def active_rows(self, connection, channel, at):
+        """返回渠道在 at 时点生效的 (记录行, 发布事件, 版本)；无生效版本返回 None。"""
+        active = self.current(connection, channel, at)
+        if active is None:
+            return None
+        revision = self.revision(connection, channel, active['revision'])
+        return json.loads(revision['records']), active, revision
+
     def decide(self, request, *, retain=True):
+        from .ramp_gate.replay import run_pipeline
+
         if not isinstance(request, dict):
             raise ValueError('request must be a JSON object')
         at = instant(request.get('at', utc_now()))
         with closing(self.connect()) as connection:
             connection.execute('BEGIN')
-            context = {}
-            dependencies = {}
-            trace = []
-            for channel, stage in self.stages.items():
-                active = self.current(connection, channel, at)
-                if active is None:
+            rows_by_channel = {}
+            for channel in self.stages:
+                loaded = self.active_rows(connection, channel, at)
+                if loaded is None:
                     return {'status': 'unavailable', 'reason': 'no_effective_revision', 'channel': channel, 'at': at}
-                revision = self.revision(connection, channel, active['revision'])
-                rows = json.loads(revision['records'])
-                consumed = {name: dependencies[name] for name in stage.UPSTREAM}
-                result = stage.run(rows, request, context, at)
-                dependency = digest([channel, active['sequence'], revision['content_hash'], consumed, result])
-                dependencies[channel] = dependency
-                trace.append({'channel': channel, 'revision': active['revision'], 'activation': active['sequence'],
-                              'depends_on': consumed, 'fingerprint': dependency,
-                              'quarantined': len(json.loads(revision['rejected']))})
-                context[channel] = result
-        decision = {'status': 'served', 'at': at, 'trace': trace, 'result': result}
+                rows_by_channel[channel] = loaded
+            decision = run_pipeline(self, rows_by_channel, request, at)
         if retain:
             decision['receipt'] = uuid.uuid4().hex
             with self.write() as connection:

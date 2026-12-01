@@ -6,6 +6,7 @@ from fastapi.responses import JSONResponse
 
 from .workflow import TITLE, CHANNELS, open_store
 from .runtime import Conflict, Missing
+from .ramp_gate.gate import RampBlocked
 
 
 @lru_cache(maxsize=1)
@@ -25,6 +26,12 @@ app = FastAPI(title=TITLE, lifespan=lifespan)
 @app.exception_handler(Conflict)
 async def conflict_response(request, error):
     return JSONResponse(status_code=409, content={'detail': str(error)})
+
+
+@app.exception_handler(RampBlocked)
+async def ramp_blocked_response(request, error):
+    return JSONResponse(status_code=409, content={'detail': str(error), 'reasons': error.reasons,
+                                                   'checks': error.checks})
 
 
 @app.exception_handler(Missing)
@@ -71,6 +78,16 @@ def publish(channel: str, envelope: dict):
 @app.post('/api/channels/{channel}/rollback')
 def rollback(channel: str, envelope: dict):
     return store().rollback(channel, envelope)
+
+
+@app.post('/api/ramp/review')
+def ramp_review(command: dict):
+    return store().ramp_review(command)
+
+
+@app.post('/api/ramp/publish')
+def ramp_publish(command: dict):
+    return store().ramp_publish(command)
 
 
 @app.get('/api/channels/{channel}/history')

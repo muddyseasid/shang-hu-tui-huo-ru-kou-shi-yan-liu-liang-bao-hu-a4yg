@@ -28,6 +28,9 @@ def parser():
         operation = commands.add_parser(name, help=f'{name} a source revision')
         operation.add_argument('channel', choices=CHANNELS)
         operation.add_argument('input', help='revision envelope JSON file or - for stdin')
+    for name in ('ramp-review', 'ramp-publish'):
+        ramp = commands.add_parser(name, help=name.replace('-', ' '))
+        ramp.add_argument('input', help='ramp command JSON file or - for stdin')
     history = commands.add_parser('history', help='inspect publication history and quarantined rows')
     history.add_argument('channel', choices=CHANNELS)
     receipt = commands.add_parser('receipt', help='read an existing decision receipt')
@@ -46,6 +49,9 @@ def execute(options):
         return {'channel': options.channel, 'publications': store.history(options.channel)}
     if options.command == 'receipt':
         return store.receipt(options.identifier)
+    if options.command in ('ramp-review', 'ramp-publish'):
+        method = 'ramp_review' if options.command == 'ramp-review' else 'ramp_publish'
+        return getattr(store, method)(object_file(options.input))
     return getattr(store, options.command)(options.channel, object_file(options.input))
 
 
